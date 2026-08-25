@@ -588,6 +588,44 @@ export function useComposerActions({
     [attachImagePath, copy.clipboard, copy.clipboardPasteFailed, copy.noClipboardImage]
   )
 
+  const pasteClipboardText = useCallback(async () => {
+    try {
+      const result = await window.hermesDesktop?.saveClipboardText()
+
+      if (!result || result.status === 'empty') {
+        notify({
+          kind: 'warning',
+          title: copy.clipboard,
+          message: copy.noClipboardText
+        })
+
+        return false
+      }
+
+      if (result.status === 'too_large') {
+        notify({
+          kind: 'warning',
+          title: copy.clipboard,
+          message: copy.clipboardTextTooLarge
+        })
+
+        return false
+      }
+
+      return attachContextFilePath(result.path)
+    } catch (err) {
+      notifyError(err, copy.clipboardPasteFailed)
+
+      return false
+    }
+  }, [
+    attachContextFilePath,
+    copy.clipboard,
+    copy.clipboardPasteFailed,
+    copy.clipboardTextTooLarge,
+    copy.noClipboardText
+  ])
+
   const attachContextFolderPath = useCallback(
     (folderPath: string) => {
       if (!folderPath) {
@@ -734,6 +772,7 @@ export function useComposerActions({
     attachPrCommentUrl,
     insertContextPathInlineRef,
     pasteClipboardImage,
+    pasteClipboardText,
     pickContextPaths,
     pickImages,
     removeAttachment

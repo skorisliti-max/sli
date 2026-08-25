@@ -77,6 +77,13 @@ import {
 import { decideBootstrapRepair } from './bootstrap-repair-guard'
 import { runBootstrap } from './bootstrap-runner'
 import { detectBundleSkew } from './bundle-skew'
+import {
+  clipboardTextExtension,
+  type ClipboardTextSaveResult,
+  composerTextFilenamePrefix,
+  hasClipboardText,
+  isClipboardTextTooLarge
+} from './composer-clipboard'
 import { applyConnectionChange } from './connection-apply'
 import {
   apiRequestRegistryConnectionId,
@@ -5733,6 +5740,19 @@ async function writeComposerImage(buffer, ext = '.png') {
   const random = crypto.randomBytes(3).toString('hex')
   const filePath = path.join(dir, `composer_${stamp}_${random}${safeExt}`)
   await fs.promises.writeFile(filePath, buffer)
+
+  return filePath
+}
+
+async function writeComposerText(text) {
+  const safePreview = composerTextFilenamePrefix(text)
+
+  const dir = path.join(app.getPath('userData'), 'composer-files')
+  await fs.promises.mkdir(dir, { recursive: true })
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-').replace('T', '_').replace('Z', '')
+  const random = crypto.randomBytes(3).toString('hex')
+  const filePath = path.join(dir, `${safePreview}_${stamp}_${random}${clipboardTextExtension(text)}`)
+  await fs.promises.writeFile(filePath, text, 'utf8')
 
   return filePath
 }
@@ -14527,6 +14547,20 @@ ipcMain.handle('hermes:saveClipboardImage', async () => {
   }
 
   return ''
+})
+
+ipcMain.handle('hermes:saveClipboardText', async () => {
+  const text = clipboard.readText()
+
+  if (!hasClipboardText(text)) {
+    return { status: 'empty' } satisfies ClipboardTextSaveResult
+  }
+
+  if (isClipboardTextTooLarge(text)) {
+    return { status: 'too_large' } satisfies ClipboardTextSaveResult
+  }
+
+  return { status: 'saved', path: await writeComposerText(text) } satisfies ClipboardTextSaveResult
 })
 
 ipcMain.handle('hermes:normalizePreviewTarget', (_event, target, baseDir) =>
