@@ -355,9 +355,15 @@ def test_stream_uses_rewritten_request_and_post_intercept_chunks(relay_turn):
         relay.intercepts.deregister_llm_request("hermes-test-request")
 
     assert captured_requests[0]["temperature"] == 0.25
-    assert captured_requests[0]["extra_headers"] == {
-        "authorization": "Bearer provider-token"
-    }
+    headers = captured_requests[0]["extra_headers"]
+    assert headers["authorization"] == "Bearer provider-token"
+    version, trace_id, parent_id, flags = headers["traceparent"].split("-")
+    assert version == "00"
+    assert len(trace_id) == 32
+    assert len(parent_id) == 16
+    assert flags == "01"
+    int(trace_id, 16)
+    int(parent_id, 16)
     assert chunks[0].choices[0].delta.content == "HELLO"
     assert stream.output_modified is True
     assert turn.logical_llm_calls == {}
