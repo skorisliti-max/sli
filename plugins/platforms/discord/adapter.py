@@ -27,7 +27,7 @@ import traceback
 from collections import defaultdict
 from contextlib import suppress
 from typing import Callable, Dict, List, Optional, Any, Tuple
-from urllib.parse import quote, urljoin
+from urllib.parse import quote
 
 from agent.async_utils import (
     consume_detached_task_result as _consume_background_task_result,
@@ -97,8 +97,6 @@ _DISCORD_NONCONVERSATIONAL_METADATA_KEYS = frozenset({
     "non_conversational",
     "non_conversational_history",
 })
-_DISCORD_IMAGE_REDIRECT_STATUSES = {301, 302, 303, 307, 308}
-_DISCORD_IMAGE_MAX_REDIRECTS = 10
 # Upgrade-bridge fallback only. The primary mechanism is the persisted
 # non-conversational message-ID set populated from explicitly marked sends
 # (metadata["non_conversational"]). These regexes exist solely to recognize
@@ -172,44 +170,51 @@ from gateway.platforms.base import (
     utf16_len,
     validate_inbound_media_size,
 )
-from tools.url_safety import is_safe_url
+from tools.url_safety import create_ssrf_safe_async_client, is_safe_url
+
+from .outbound_image_fetch import (
+    _DISCORD_IMAGE_BATCH_DOWNLOAD_MAX_BYTES,
+    _DISCORD_IMAGE_DOWNLOAD_BUDGET_CONTEXT,
+    _DISCORD_IMAGE_DOWNLOAD_MAX_BYTES,
+    _DISCORD_IMAGE_MAX_REDIRECTS,
+    _DISCORD_IMAGE_REDIRECT_STATUSES,
+    _DiscordImageDownloadBudget,
+    _discord_image_extension_from_bytes,
+    _read_response_bytes_bounded,
+    _create_discord_image_http_client as _create_discord_image_http_client_impl,
+    _read_url_image_with_redirect_guard as _read_url_image_with_redirect_guard_impl,
+)
 
 
 async def _read_url_image_with_redirect_guard(
-    session: Any,
+    client: Any,
     url: str,
     *,
     timeout: Any,
     request_kwargs: Dict[str, Any],
+    download_budget: Any = None,
 ) -> Tuple[int, bytes, Dict[str, str]]:
-    """Read an image URL while re-checking every redirect target for SSRF."""
-    current_url = url
-    for _ in range(_DISCORD_IMAGE_MAX_REDIRECTS + 1):
-        if not is_safe_url(current_url):
-            raise ValueError("Blocked unsafe image URL redirect")
+    """Compatibility wrapper retaining adapter-level patch seams."""
+    return await _read_url_image_with_redirect_guard_impl(
+        client,
+        url,
+        timeout=timeout,
+        request_kwargs=request_kwargs,
+        download_budget=download_budget,
+        is_safe_url_fn=is_safe_url,
+        max_bytes=_DISCORD_IMAGE_DOWNLOAD_MAX_BYTES,
+        read_response_bytes_fn=_read_response_bytes_bounded,
+        redirect_statuses=_DISCORD_IMAGE_REDIRECT_STATUSES,
+        max_redirects=_DISCORD_IMAGE_MAX_REDIRECTS,
+    )
 
-        async with session.get(
-            current_url,
-            timeout=timeout,
-            allow_redirects=False,
-            **request_kwargs,
-        ) as resp:
-            raw_headers = getattr(resp, "headers", {}) or {}
-            headers = {str(key).lower(): value for key, value in dict(raw_headers).items()}
-            status = int(getattr(resp, "status", 0))
-            if status in _DISCORD_IMAGE_REDIRECT_STATUSES:
-                location = headers.get("location")
-                if not location:
-                    return status, b"", headers
-                next_url = urljoin(current_url, str(location))
-                if not is_safe_url(next_url):
-                    raise ValueError("Blocked redirect to private/internal address")
-                current_url = next_url
-                continue
 
-            return status, await resp.read(), headers
-
-    raise ValueError("Too many image URL redirects")
+def _create_discord_image_http_client(proxy_url: Optional[str] = None) -> Any:
+    """Compatibility wrapper retaining the adapter-level factory seam."""
+    return _create_discord_image_http_client_impl(
+        proxy_url,
+        client_factory=create_ssrf_safe_async_client,
+    )
 
 
 def _truncate_discord_component_text(text: str, limit: int) -> str:
@@ -4033,6 +4038,21 @@ class DiscordAdapter(BasePlatformAdapter):
             )
         return SendResult(success=True, message_id=str(msg.id))
 
+    async def _send_multiple_images_via_base_with_budget(
+        self,
+        chat_id: str,
+        images: List[Tuple[str, str]],
+        metadata: Optional[Dict[str, Any]],
+        human_delay: float,
+        download_budget: Any,
+    ) -> None:
+        """Run the per-image fallback without escaping the batch budget."""
+        token = _DISCORD_IMAGE_DOWNLOAD_BUDGET_CONTEXT.set(download_budget)
+        try:
+            await super().send_multiple_images(chat_id, images, metadata, human_delay)
+        finally:
+            _DISCORD_IMAGE_DOWNLOAD_BUDGET_CONTEXT.reset(token)
+
     async def send_multiple_images(
         self,
         chat_id: str,
@@ -4054,12 +4074,22 @@ class DiscordAdapter(BasePlatformAdapter):
         if not images:
             return
 
+        image_download_budget = _DiscordImageDownloadBudget(
+            _DISCORD_IMAGE_BATCH_DOWNLOAD_MAX_BYTES
+        )
+
         try:
             import discord as _discord_mod
             import io as _io
             from urllib.parse import unquote as _unquote
         except Exception:  # pragma: no cover
-            await super().send_multiple_images(chat_id, images, metadata, human_delay)
+            await self._send_multiple_images_via_base_with_budget(
+                chat_id,
+                images,
+                metadata,
+                human_delay,
+                image_download_budget,
+            )
             return
 
         try:
@@ -4071,7 +4101,13 @@ class DiscordAdapter(BasePlatformAdapter):
                 return
         except Exception as e:
             logger.warning("[%s] Failed to resolve channel for multi-image send: %s", self.name, e)
-            await super().send_multiple_images(chat_id, images, metadata, human_delay)
+            await self._send_multiple_images_via_base_with_budget(
+                chat_id,
+                images,
+                metadata,
+                human_delay,
+                image_download_budget,
+            )
             return
 
         CHUNK = 10
@@ -4083,7 +4119,7 @@ class DiscordAdapter(BasePlatformAdapter):
 
             files: List[Any] = []
             captions: List[str] = []
-            aiohttp_session = None
+            image_http_client = None
             try:
                 for image_url, alt_text in chunk:
                     if alt_text:
@@ -4100,17 +4136,16 @@ class DiscordAdapter(BasePlatformAdapter):
                             continue
                         # Download to BytesIO so it renders inline
                         try:
-                            import aiohttp as _aiohttp
-                            from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
-                            _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
-                            _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
-                            if aiohttp_session is None:
-                                aiohttp_session = _aiohttp.ClientSession(**_sess_kw)
+                            from gateway.platforms.base import resolve_proxy_url
+                            if image_http_client is None:
+                                _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
+                                image_http_client = _create_discord_image_http_client(_proxy)
                             status, data, headers = await _read_url_image_with_redirect_guard(
-                                aiohttp_session,
+                                image_http_client,
                                 image_url,
-                                timeout=_aiohttp.ClientTimeout(total=30),
-                                request_kwargs=_req_kw,
+                                timeout=30.0,
+                                request_kwargs={},
+                                download_budget=image_download_budget,
                             )
                             if status != 200:
                                 logger.warning(
@@ -4118,14 +4153,9 @@ class DiscordAdapter(BasePlatformAdapter):
                                     self.name, status, image_url[:80],
                                 )
                                 continue
-                            ct = headers.get("content-type", "image/png")
-                            ext = "png"
-                            if "jpeg" in ct or "jpg" in ct:
-                                ext = "jpg"
-                            elif "gif" in ct:
-                                ext = "gif"
-                            elif "webp" in ct:
-                                ext = "webp"
+                            ext = _discord_image_extension_from_bytes(data)
+                            if ext is None:
+                                raise ValueError("Downloaded response is not a supported image")
                             files.append(_discord_mod.File(_io.BytesIO(data), filename=f"image_{len(files)}.{ext}"))
                         except Exception as dl_err:
                             logger.warning("[%s] Download failed for %s: %s", self.name, image_url[:80], dl_err)
@@ -4155,11 +4185,17 @@ class DiscordAdapter(BasePlatformAdapter):
                     self.name, chunk_idx + 1, len(chunks), e,
                     exc_info=True,
                 )
-                await super().send_multiple_images(chat_id, chunk, metadata, human_delay=human_delay)
+                await self._send_multiple_images_via_base_with_budget(
+                    chat_id,
+                    chunk,
+                    metadata,
+                    human_delay,
+                    image_download_budget,
+                )
             finally:
-                if aiohttp_session is not None:
+                if image_http_client is not None:
                     try:
-                        await aiohttp_session.close()
+                        await image_http_client.aclose()
                     except Exception:
                         pass
 
@@ -5413,8 +5449,6 @@ class DiscordAdapter(BasePlatformAdapter):
             return await super().send_image(chat_id, image_url, caption, reply_to, metadata=metadata)
 
         try:
-            import aiohttp
-
             channel = self._client.get_channel(int(chat_id))
             if not channel:
                 channel = await self._client.fetch_channel(int(chat_id))
@@ -5423,28 +5457,23 @@ class DiscordAdapter(BasePlatformAdapter):
 
             # Download the image and send as a Discord file attachment
             # (Discord renders attachments inline, unlike plain URLs)
-            from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
+            from gateway.platforms.base import resolve_proxy_url
             _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
-            _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
-            async with aiohttp.ClientSession(**_sess_kw) as session:
-                status, image_data, headers = await _read_url_image_with_redirect_guard(
-                    session,
+            download_budget = _DISCORD_IMAGE_DOWNLOAD_BUDGET_CONTEXT.get()
+            async with _create_discord_image_http_client(_proxy) as client:
+                status, image_data, _headers = await _read_url_image_with_redirect_guard(
+                    client,
                     image_url,
-                    timeout=aiohttp.ClientTimeout(total=30),
-                    request_kwargs=_req_kw,
+                    timeout=30.0,
+                    request_kwargs={},
+                    download_budget=download_budget,
                 )
                 if status != 200:
                     raise Exception(f"Failed to download image: HTTP {status}")
 
-                # Determine filename from URL or content type
-                content_type = headers.get("content-type", "image/png")
-                ext = "png"
-                if "jpeg" in content_type or "jpg" in content_type:
-                    ext = "jpg"
-                elif "gif" in content_type:
-                    ext = "gif"
-                elif "webp" in content_type:
-                    ext = "webp"
+                ext = _discord_image_extension_from_bytes(image_data)
+                if ext is None:
+                    raise ValueError("Downloaded response is not a supported image")
 
                 import io
                 file = discord.File(io.BytesIO(image_data), filename=f"image.{ext}")
@@ -5464,7 +5493,7 @@ class DiscordAdapter(BasePlatformAdapter):
 
         except ImportError:
             logger.warning(
-                "[%s] aiohttp not installed, falling back to URL. Run: pip install aiohttp",
+                "[%s] httpx not installed, falling back to URL. Run: pip install httpx",
                 self.name,
                 exc_info=True,
             )
@@ -5495,8 +5524,6 @@ class DiscordAdapter(BasePlatformAdapter):
             return await super().send_animation(chat_id, animation_url, caption, reply_to, metadata=metadata)
 
         try:
-            import aiohttp
-
             channel = self._client.get_channel(int(chat_id))
             if not channel:
                 channel = await self._client.fetch_channel(int(chat_id))
@@ -5505,18 +5532,35 @@ class DiscordAdapter(BasePlatformAdapter):
 
             # Download the GIF and send as a Discord file attachment
             # (Discord renders .gif attachments as auto-playing animations inline)
-            from gateway.platforms.base import resolve_proxy_url, proxy_kwargs_for_aiohttp
+            from gateway.platforms.base import resolve_proxy_url
             _proxy = resolve_proxy_url(platform_env_var="DISCORD_PROXY")
-            _sess_kw, _req_kw = proxy_kwargs_for_aiohttp(_proxy)
-            async with aiohttp.ClientSession(**_sess_kw) as session:
+            download_budget = _DISCORD_IMAGE_DOWNLOAD_BUDGET_CONTEXT.get()
+            async with _create_discord_image_http_client(_proxy) as client:
                 status, animation_data, _headers = await _read_url_image_with_redirect_guard(
-                    session,
+                    client,
                     animation_url,
-                    timeout=aiohttp.ClientTimeout(total=30),
-                    request_kwargs=_req_kw,
+                    timeout=30.0,
+                    request_kwargs={},
+                    download_budget=download_budget,
                 )
                 if status != 200:
                     raise Exception(f"Failed to download animation: HTTP {status}")
+
+                ext = _discord_image_extension_from_bytes(animation_data)
+                if ext != "gif":
+                    logger.warning(
+                        "[%s] Downloaded animation response is not a GIF: %s",
+                        self.name,
+                        animation_url[:80],
+                    )
+                    return await BasePlatformAdapter.send_image(
+                        self,
+                        chat_id,
+                        animation_url,
+                        caption,
+                        reply_to,
+                        metadata=metadata,
+                    )
 
                 import io
                 file = discord.File(io.BytesIO(animation_data), filename="animation.gif")
@@ -5536,11 +5580,18 @@ class DiscordAdapter(BasePlatformAdapter):
 
         except ImportError:
             logger.warning(
-                "[%s] aiohttp not installed, falling back to URL. Run: pip install aiohttp",
+                "[%s] httpx not installed, falling back to URL. Run: pip install httpx",
                 self.name,
                 exc_info=True,
             )
-            return await super().send_animation(chat_id, animation_url, caption, reply_to, metadata=metadata)
+            return await BasePlatformAdapter.send_image(
+                self,
+                chat_id,
+                animation_url,
+                caption,
+                reply_to,
+                metadata=metadata,
+            )
         except Exception as e:  # pragma: no cover - defensive logging
             logger.error(
                 "[%s] Failed to send animation attachment, falling back to URL: %s",
@@ -5548,7 +5599,14 @@ class DiscordAdapter(BasePlatformAdapter):
                 e,
                 exc_info=True,
             )
-            return await super().send_animation(chat_id, animation_url, caption, reply_to, metadata=metadata)
+            return await BasePlatformAdapter.send_image(
+                self,
+                chat_id,
+                animation_url,
+                caption,
+                reply_to,
+                metadata=metadata,
+            )
 
     async def send_video(
         self,
